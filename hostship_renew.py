@@ -31,6 +31,7 @@ HostShip 服务器自动续期脚本（会话版 v3）
 """
 
 import hashlib
+import html
 import json
 import os
 import re
@@ -38,6 +39,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timedelta, timezone
 
 BASE = os.environ.get('PANEL_BASE', 'https://panel.host-ship.com').rstrip('/')
 COOKIE_RAW = os.environ.get('PANEL_COOKIE', '').strip()
@@ -142,13 +144,65 @@ def tg_send(text: str):
         return
     try:
         data = urllib.parse.urlencode(
-            {'chat_id': TG_CHAT_ID, 'text': text}).encode()
+            {'chat_id': TG_CHAT_ID, 'text': text,
+             'parse_mode': 'HTML'}).encode()
         req = urllib.request.Request(
             f'https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage',
             data=data)
         urllib.request.urlopen(req, timeout=20).read()
     except Exception as e:
         log(f'[WARN] Telegram 通知失败: {e}')
+
+
+BJ = timezone(timedelta(hours=8))
+
+
+def esc(value) -> str:
+    return html.escape(str(value if value is not None else ''))
+
+
+def fmt_expiry(value) -> str:
+    """ISO 时间 → 北京时间「2026-12-13 08:15（剩 13 天 4 小时）」。
+
+    解析不了就原样返回，取不到返回「未知」。
+    """
+    if not value:
+        return '未知'
+    text = str(value)
+    try:
+        dt = datetime.fromisoformat(text.replace('Z', '+00:00'))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+    except Exception:
+        return text
+    secs = int((dt - datetime.now(timezone.utc)).total_seconds())
+    if secs < 0:
+        remain = '已过期'
+    else:
+        d, rem = divmod(secs, 86400)
+        remain = f'剩 {d} 天 {rem // 3600} 小时' if d else f'剩 {rem // 3600} 小时'
+    return f'{dt.astimezone(BJ):%Y-%m-%d %H:%M}（{remain}）'
+
+
+def tg_card(status_line: str, lines) -> str:
+    """通知版式：标题行 + 状态行 + 明细行，一眼看完。"""
+    return '\n'.join(['🛰 <b>HostShip 自动续期</b>', status_line, *lines])
+
+
+def panel_error_detail(body: str) -> str:
+    """从面板 JSON 错误里提炼一句人话；提炼不出返回空串。"""
+    try:
+        errs = json.loads(body).get('errors') or []
+        if errs:
+            detail = str(errs[0].get('detail') or '').strip()
+            known = {
+                'You cannot add more than 14 days of renewal time.':
+                    '剩余时间已顶到 14 天上限，还没到能续期的时候',
+            }
+            return known.get(detail, detail)
+    except Exception:
+        pass
+    return ''
 
 
 def get_server(sess: Session, identifier: str):
@@ -205,7 +259,8 @@ def main() -> int:
     if status != 200:
         log(f'[ERROR] 会话已失效（账号接口 HTTP {status}），'
             '请重新抓取 PANEL_COOKIE')
-        tg_send('HostShip 续期失败：面板会话已失效，请重新抓取 Cookie。')
+        tg_send(tg_card('🔑 <b>会话已失效</b>',
+                        ['面板登录态过期了，请重新抓取 Cookie 填回 PANEL_COOKIE。']))
         save_latest_cookie(sess)
         return 1
     try:
@@ -241,6 +296,8 @@ def main() -> int:
             return 1
 
     expiry_before = attrs.get('renewal_expires_at')
+    server_line = f"🖥 服务器：<b>{esc(attrs.get('name') or identifier)}</b>"
+    expiry_line = f"⏰ 当前到期：{esc(fmt_expiry(expiry_before))}"
     log(f"[INFO] 服务器 {attrs.get('name')} identifier={identifier} "
         f"到期={expiry_before} renewable={attrs.get('renewable')} "
         f"cooldown={attrs.get('renewal_cooldown')} "
@@ -263,18 +320,31 @@ def main() -> int:
         expiry_after = attrs2.get('renewal_expires_at')
         if expiry_after and expiry_after != expiry_before:
             log(f'[SUCCESS] 续期成功，新到期时间: {expiry_after}')
-            tg_send(f'HostShip 续期成功，新到期：{expiry_after}')
+            tg_send(tg_card(
+                '✅ <b>续期成功</b>',
+                [server_line,
+                 f'⏰ 到期：{esc(fmt_expiry(expiry_before))} → '
+                 f'<b>{esc(fmt_expiry(expiry_after))}</b>']))
         else:
             log(f'[SUCCESS] 续期接口已接受，回读到期: {expiry_after}')
-            tg_send('HostShip 续期接口已接受，请留意面板到期时间。')
+            tg_send(tg_card(
+                '✅ <b>续期已受理</b>',
+                [server_line,
+                 f'⏰ 当前到期：{esc(fmt_expiry(expiry_after))}',
+                 '面板已接受续期请求，到期时间暂未变化。']))
     elif 'captcha' in body_low:
         log('[ERROR] 网页会话调用续期也被 captcha 拦住，'
             '需要在面板里手动点续期')
-        tg_send('HostShip 续期被 captcha 拦住，需要手动在面板续期。')
+        tg_send(tg_card(
+            '🧩 <b>被人机验证拦住</b>',
+            [server_line, expiry_line,
+             '这一轮自动续期过不去，需要你在面板里手动点一次续期。']))
         result = 1
     elif status in (401, 403):
         log('[ERROR] 会话被拒绝（续期时），请重新抓取 PANEL_COOKIE')
-        tg_send('HostShip 续期失败：面板会话被拒绝，请重新抓取 Cookie。')
+        tg_send(tg_card(
+            '🔒 <b>会话被拒绝</b>',
+            ['续期时面板拒绝了当前会话，请重新抓取 Cookie 填回 PANEL_COOKIE。']))
         result = 1
     elif status == 419:
         log(f'[ERROR] CSRF 令牌重试后仍不匹配: {body[:200]}')
@@ -284,10 +354,16 @@ def main() -> int:
         # 但把原文带出来便于核对，并发 TG 让用户看得见。
         log(f'[INFO] 面板拒绝续期（HTTP {status}），按未到窗口/冷却处理: '
             f'{body[:250]}')
-        tg_send(f'HostShip 本轮未续期（HTTP {status}）：{body[:150]}')
+        reason = panel_error_detail(body)
+        lines = [server_line, expiry_line]
+        lines.append(f'📌 原因：{esc(reason)}' if reason
+                     else f'📌 面板返回：HTTP {status}')
+        tg_send(tg_card('⏳ <b>本轮未续期</b>', lines))
     else:
         log(f'[ERROR] 续期失败: HTTP {status} {body[:250]}')
-        tg_send(f'HostShip 续期失败：HTTP {status}')
+        tg_send(tg_card('❌ <b>续期失败</b>',
+                        [server_line, expiry_line,
+                         f'📌 面板返回：HTTP {status}']))
         result = 1
 
     save_latest_cookie(sess)
